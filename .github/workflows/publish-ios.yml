@@ -1,0 +1,108 @@
+name: Publish latest three iOS builds
+on:
+  workflow_run:
+    workflows: ['Build GT4 Revisited for iOS']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-ios.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-gt4-ios
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify successful main builds and rotate managed releases
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib, io, json, os, pathlib, re, subprocess, zipfile
+          repo = os.environ['GITHUB_REPOSITORY']
+          prefix = 'repos/' + repo + '/'
+          marker = '<!-- gt4-ios-builder:managed-v1 -->'
+          def gh(*args):
+              return subprocess.check_output(['gh', *args])
+          def pages(path, field=None):
+              data = json.loads(gh('api','--paginate','--slurp',prefix+path))
+              for page in data:
+                  yield from (page[field] if field else page)
+          def assets(v):
+              name = f'GT4-Revisited-{v}-unsigned.ipa'
+              return {name, name+'.sha256'}
+          def order(v):
+              return tuple(map(int,v[1:].split('.')))
+          def managed():
+              result = {}
+              for r in pages('releases?per_page=100'):
+                  m = re.fullmatch(r'ios-(v[0-9]+\.[0-9]+\.[0-9]+)',r['tag_name'])
+                  if not m or r['draft'] or r['prerelease'] or r['author']['login'] != 'github-actions[bot]':
+                      continue
+                  v = m[1]
+                  if marker in (r['body'] or '') and {a['name'] for a in r['assets'] if a['state']=='uploaded'} == assets(v) and len(r['assets']) == 2:
+                      result[v] = r
+              return result
+
+          # No source checkout. Treat build outputs strictly as data.
+          existing = managed()
+          builds = {}
+          runs = pages('actions/workflows/gt4-ios.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=100','workflow_runs')
+          for run in runs:
+              m = re.fullmatch(r'GT4 Revisited (v[0-9]+\.[0-9]+\.[0-9]+) for iOS',run['display_title'])
+              if not m or run['id']==52823501945 or run['head_repository']['full_name'] != repo:
+                  continue
+              v = m[1]
+              if v in existing or v in builds:
+                  continue
+              if len(existing) >= 3 and order(v) <= order(sorted(existing,key=order)[-3]):
+                  continue
+              for a in pages('actions/runs/'+str(run['id'])+'/artifacts?per_page=100','artifacts'):
+                  if not a['expired'] and a['name']==f'GT4-Revisited-{v}-iOS':
+                      builds[v] = (run,a)
+                      break
+          wanted = sorted(set(existing)|set(builds),key=order,reverse=True)[:3]
+          print('Versions to retain:',wanted)
+          for v in reversed(wanted):
+              if v in existing:
+                  continue
+              run,a = builds[v]
+              blob = gh('api',prefix+'actions/artifacts/'+str(a['id'])+'/zip')
+              if a.get('digest') and a['digest'] != 'sha256:'+hashlib.sha256(blob).hexdigest():
+                  raise SystemExit('GitHub artifact digest mismatch')
+              name = f'GT4-Revisited-{v}-unsigned.ipa'
+              with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                  if set(z.namelist()) != assets(v) or len(z.namelist()) != 2 or sum(i.file_size for i in z.infolist()) > 512*1024**2:
+                      raise SystemExit('Unexpected artifact layout')
+                  ipa = z.read(name)
+                  digest = hashlib.sha256(ipa).hexdigest()
+                  checksum = digest+'  '+name+'\n'
+                  if z.read(name+'.sha256') != checksum.encode():
+                      raise SystemExit('IPA checksum mismatch')
+              with zipfile.ZipFile(io.BytesIO(ipa)) as package:
+                  if 'Payload/gt4r.app/Info.plist' not in package.namelist():
+                      raise SystemExit('Missing app bundle')
+              pathlib.Path(name).write_bytes(ipa)
+              pathlib.Path(name+'.sha256').write_text(checksum)
+              notes = (marker+'\nUnofficial unsigned community build. No game data included.\n\n'
+                       +f'[Upstream release](https://github.com/matt-pulsipher/GT4-revisited/releases/tag/{v})'
+                       +' · [Build and source revision]('+run['html_url']+')\n\nSHA-256: '+digest)
+              print(gh('release','create','ios-'+v,name,name+'.sha256','--repo',repo,'--target','main',
+                       '--title','GT4 Revisited '+v+' for iOS (unsigned)','--notes',notes,
+                       '--latest='+str(v==wanted[0]).lower()).decode())
+          # Only rotate after confirming all intended versions and both assets exist.
+          published = managed()
+          if not set(wanted).issubset(published):
+              raise SystemExit('Publication incomplete. Keeping older downloads.')
+          for v in sorted(published,key=order,reverse=True)[3:]:
+              r = published[v]
+              gh('api','--method','DELETE',prefix+'releases/'+str(r['id']))
+              print('Removed managed release',v,'and retained its Git tag')
+          print('Publication check complete')
