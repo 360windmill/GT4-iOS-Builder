@@ -1,0 +1,73 @@
+name: Check GT4 Revisited releases
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/watch-releases.yml']
+concurrency:
+  group: gt4-release-check
+  cancel-in-progress: false
+permissions:
+  actions: write
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Dispatch one unsigned iOS build per new stable release
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import datetime as dt, json, os, re, urllib.request as http
+          upstream = 'matt-pulsipher/GT4-revisited'
+          repo = os.environ['GITHUB_REPOSITORY']
+          workflow = repo + '/actions/workflows/gt4-ios.yml'
+          def api(path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = http.Request('https://api.github.com/repos/' + path, data=data, headers={
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                  'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
+              with http.urlopen(req, timeout=30) as res:
+                  return json.loads(res.read() or b'null')
+
+          def pages(path, key=None):
+              for n in range(1, 11):
+                  result = api(f'{path}per_page=100&page={n}')
+                  items = result[key] if key else result
+                  yield from items
+                  if len(items) < 100:
+                      return
+              raise RuntimeError('Pagination limit exceeded')
+
+          # Keep the lookback shorter than normal GitHub run history retention.
+          cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
+          tags = set()
+          for r in pages(upstream + '/releases?'):
+              if r['draft'] or r['prerelease'] or (r['published_at'] or '') < cutoff:
+                  continue
+              tag = r['tag_name']
+              if re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag) and tuple(map(int,tag[1:].split('.'))) >= (0,5,0):
+                  tags.add(tag)
+
+          # The initial, truncated workflow could never create an IPA.
+          seen = {r['display_title'] for r in pages(workflow + '/runs?branch=main&event=workflow_dispatch&', 'workflow_runs')
+                  if r['id'] != 52823501945}
+          notes = []
+          for tag in sorted(tags, key=lambda v: tuple(map(int,v[1:].split('.')))):
+              if f'GT4 Revisited {tag} for iOS' in seen:
+                  notes.append(f'{tag} already requested')
+                  continue
+              sha = api(upstream + '/commits/' + tag)['sha']
+              if not re.fullmatch('[0-9a-f]{40}', sha):
+                  raise RuntimeError('Unexpected SHA for ' + tag)
+              api(workflow + '/dispatches', {'ref':'main', 'inputs':{'version':tag, 'expected_commit':sha}})
+              notes.append(f'Queued {tag} at {sha}')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              for note in notes or ['No recent stable releases']:
+                  print(note)
+                  print('- ' + note, file=f)
+          print('Check complete')
