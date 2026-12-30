@@ -1,0 +1,46 @@
+name: Build GT4 Revisited for iOS
+run-name: GT4 Revisited ${{ inputs.version }} for iOS
+'on':
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Official release tag (v0.5.0 is pinned)
+        type: string
+        default: v0.5.0
+        required: true
+      expected_commit:
+        description: Full official commit SHA (required for other versions)
+        type: string
+        required: false
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      TAG: ${{ inputs.version }}
+      EXPECTED: ${{ inputs.expected_commit }}
+    defaults:
+      run:
+        shell: python
+    steps:
+      - name: Verify upstream tag and initialize its pinned submodules
+        run: |
+          import os, re, subprocess as sp
+          tag = os.environ['TAG']
+          pin = '7f7b9cb70d41f945f3076fa240510d98d77459ad'
+          expected = os.environ.get('EXPECTED', '').strip().lower()
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+              raise SystemExit('Use a release tag such as v0.5.0')
+          if tag == 'v0.5.0':
+              if expected and expected != pin:
+                  raise SystemExit('Conflicting v0.5.0 pin')
+              expected = pin
+          if not re.fullmatch('[0-9a-f]{40}', expected):
+              raise SystemExit('Supply the full 40-character upstream commit ID')
+          url = 'https://github.com/matt-pulsipher/GT4-revisited.git'
+          sp.check_call(['git','init','src'])
+          git = ['git','-C','src']
+          sp.check_call(git + ['remote','add','origin',url])
+          sp.check_call(git + ['fetch','--depth=1','--no-tags','origin','refs/tags/'+tag])
+          actual = sp.check_output(git + ['rev-parse','FETCH_HEAD^{commit}'],text=True).strip()
