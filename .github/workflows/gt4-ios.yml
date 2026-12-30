@@ -22,7 +22,7 @@ jobs:
       EXPECTED: ${{ inputs.expected_commit }}
     defaults:
       run:
-        shell: python
+        shell: python3 {0}
     steps:
       - name: Verify upstream tag and initialize its pinned submodules
         run: |
@@ -44,3 +44,53 @@ jobs:
           sp.check_call(git + ['remote','add','origin',url])
           sp.check_call(git + ['fetch','--depth=1','--no-tags','origin','refs/tags/'+tag])
           actual = sp.check_output(git + ['rev-parse','FETCH_HEAD^{commit}'],text=True).strip()
+          if actual != expected:
+              raise SystemExit('Tag does not match the expected commit: '+actual)
+          sp.check_call(git + ['checkout','--detach',actual])
+          sp.check_call(git + ['submodule','update','--init','--recursive'])
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print(f'Upstream **{tag}** at {actual}\n',file=f)
+      - name: Compile unsigned Release for iPhone
+        run: |
+          import subprocess as sp
+          sp.check_call(['xcodebuild','-version'])
+          sp.check_call(['cmake','-S','src','-B','build','-G','Xcode',
+                         '-DCMAKE_SYSTEM_NAME=iOS','-DCMAKE_OSX_SYSROOT=iphoneos',
+                         '-DCMAKE_OSX_ARCHITECTURES=arm64','-DCMAKE_OSX_DEPLOYMENT_TARGET=16.0',
+                         '-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO'])
+          sp.check_call(['cmake','--build','build','--config','Release','--target','gt4r',
+                         '--','-sdk','iphoneos','CODE_SIGNING_ALLOWED=NO','CODE_SIGNING_REQUIRED=NO'])
+      - name: Validate, package and hash the IPA
+        run: |
+          import hashlib, os, pathlib, plistlib, shutil, subprocess as sp, zipfile
+          P = pathlib.Path
+          apps = [p for p in P('build').rglob('gt4r.app') if p.parent.name == 'Release-iphoneos']
+          if len(apps) != 1:
+              raise SystemExit(f'Expected one device app, found {apps}')
+          app = apps[0]
+          info = plistlib.loads((app/'Info.plist').read_bytes())
+          exe = app/info['CFBundleExecutable']
+          if 'iPhoneOS' not in info['CFBundleSupportedPlatforms']:
+              raise SystemExit('Wrong platform')
+          sp.check_call(['lipo','-verify_arch','arm64',str(exe)])
+          P('Payload').mkdir()
+          shutil.copytree(app,P('Payload')/app.name,symlinks=True)
+          P('out').mkdir()
+          ipa = P('out')/('GT4-Revisited-'+os.environ['TAG']+'-unsigned.ipa')
+          sp.check_call(['zip','-qry',str(ipa),'Payload'])
+          with zipfile.ZipFile(ipa) as z:
+              if z.testzip() or 'Payload/gt4r.app/'+exe.name not in z.namelist():
+                  raise SystemExit('Invalid IPA')
+          digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
+          line = digest+'  '+ipa.name
+          P(str(ipa)+'.sha256').write_text(line+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('SHA-256 of unsigned IPA before signing\n\n    '+line,file=f)
+      - name: Save unsigned IPA and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GT4-Revisited-${{ inputs.version }}-iOS
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
