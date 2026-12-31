@@ -72,7 +72,7 @@ jobs:
           exe = app/info['CFBundleExecutable']
           if 'iPhoneOS' not in info['CFBundleSupportedPlatforms']:
               raise SystemExit('Wrong platform')
-          sp.check_call(['lipo','-verify_arch','arm64',str(exe)])
+          sp.check_call(['lipo',str(exe),'-verify_arch','arm64'])
           P('Payload').mkdir()
           shutil.copytree(app,P('Payload')/app.name,symlinks=True)
           P('out').mkdir()
